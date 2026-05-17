@@ -6,6 +6,7 @@ use tokio::{
     fs::File,
     io::{AsyncReadExt, BufReader},
     net::UdpSocket,
+    sync::Mutex,
     time::timeout,
 };
 
@@ -47,6 +48,7 @@ impl Command {
         socket: Arc<UdpSocket>,
         user: &mut User,
         mut ack_rx: ReceiverAck,
+        user_lock: Arc<Mutex<User>>,
     ) -> tokio::io::Result<()> {
         let path = match self {
             Command::File(p) => p.to_string(),
@@ -81,8 +83,10 @@ impl Command {
         for peer in user_clone.connected {
             let socket_clone = socket.clone();
             let packet_clone = packet.clone();
+            let ul = user_lock.clone();
+            // Use relay-aware send
             let _ = packet_clone
-                .send_packet(&socket_clone, &peer.get_addr())
+                .send_to_peer(&socket_clone, &peer.get_addr(), &ul)
                 .await;
         }
 
@@ -103,6 +107,7 @@ impl Command {
                                 let file_name_clone = file_name.clone();
                                 let path_clone = path.clone();
                                 let res_rx = ack_rx.resubscribe();
+                                let ul = user_lock.clone();
                                 let pb =
                                     m.add(ProgressBar::new((total_chunks * CHUNK_SIZE) as u64));
                                 pb.set_style(sty.clone());
@@ -116,6 +121,7 @@ impl Command {
                                         addr,
                                         res_rx,
                                         pb,
+                                        ul,
                                     )
                                     .await
                                     {
@@ -161,6 +167,7 @@ async fn handle_peer(
     addr: SocketAddr,
     mut ack_rx: ReceiverAck,
     pb: ProgressBar,
+    user_lock: Arc<Mutex<User>>,
 ) -> tokio::io::Result<()> {
     let mut buf = [0; CHUNK_SIZE];
 
@@ -176,7 +183,8 @@ async fn handle_peer(
         }
         let packet =
             Packet::create_file_packet(file_name.clone(), index, total_chunks, buf[..n].to_vec());
-        packet.send_packet(socket, &addr).await?;
+        // Use relay-aware send for file chunks
+        packet.send_to_peer(socket, &addr, &user_lock).await?;
         match timeout(Duration::from_secs(3), ack_rx.recv()).await {
             Ok(Ok(Some((pac, receiver_addr)))) => {
                 if let Packet::Ack(ack) = pac {

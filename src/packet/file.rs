@@ -11,7 +11,7 @@ use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
 use crate::user::User;
-use crate::ReceiverRes;
+use crate::{ReceiverAck, ReceiverRes};
 
 use super::Packet;
 
@@ -82,10 +82,11 @@ impl FileMetadata {
 
     pub async fn receive_file(
         &self,
-        socket: &UdpSocket,
+        socket: Arc<UdpSocket>,
         addr: SocketAddr,
         user_lock: Arc<Mutex<User>>,
         mut res_rx: ReceiverRes,
+        mut file_rx: ReceiverAck,
     ) -> std::io::Result<()> {
         user_lock.lock().await.req_res();
         print!("File Sending req from {} : [y/n] -> ", self.filename);
@@ -118,7 +119,7 @@ impl FileMetadata {
         }
 
         let packet = Packet::create_file_res(self.clone());
-        packet.send_packet(socket, &addr).await?;
+        packet.send_to_peer(&*socket, &addr, &user_lock).await?;
 
         let pb = ProgressBar::new(self.total_chunks as u64 * 59 * 1024);
         pb.set_style(ProgressStyle::with_template("{spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {bytes}/{total_bytes} ({eta})")
@@ -126,7 +127,6 @@ impl FileMetadata {
           .with_key("eta", |state: &ProgressState, w: &mut dyn std::fmt::Write| write!(w, "{:.1}s", state.eta().as_secs_f64()).unwrap())
           .progress_chars("#>-"));
 
-        let mut buf = [0; PACKET_SIZE];
         let mut file = File::create(self.filename.clone()).await?;
         let mut index = 1;
         let mut attempt = 0;
@@ -134,39 +134,40 @@ impl FileMetadata {
             if attempt >= 3 {
                 break;
             }
-            match timeout(FILE_TIMEOUT, socket.recv_from(&mut buf)).await {
-                Ok(Ok((size, _))) => {
-                    if let Some(packet) = Packet::deserialize(&buf[..size]) {
-                        match packet {
-                            Packet::File(f) => {
-                                if (f.chunk_index == index) && f.verify_chunk() {
-                                    if let Err(e) = file.write_all(&f.data).await {
-                                        println!("Error writing file. \n{}", e);
-                                        attempt += 1;
-                                        continue;
-                                    }
-                                    index += 1;
-                                    pb.set_position(index as u64 * 59 * 1024);
-                                } else {
-                                    println!("f.chunk_index==index: {}", f.chunk_index == index);
-                                    println!("file verification: {}", f.verify_chunk());
-                                }
+            match timeout(FILE_TIMEOUT, file_rx.recv()).await {
+                Ok(Ok(Some((packet, from_addr)))) => {
+                    if from_addr != addr {
+                        continue;
+                    }
+                    if let Packet::File(f) = packet {
+                        if (f.chunk_index == index) && f.verify_chunk() {
+                            if let Err(e) = file.write_all(&f.data).await {
+                                println!("Error writing file. \n{}", e);
+                                attempt += 1;
+                                continue;
                             }
-                            _ => println!("Other Peer Want to contact"),
+                            index += 1;
+                            pb.set_position(index as u64 * 59 * 1024);
+                        } else {
+                            println!("f.chunk_index==index: {}", f.chunk_index == index);
+                            println!("file verification: {}", f.verify_chunk());
                         }
                     }
+                }
+                Ok(Ok(None)) => {
+                    continue;
                 }
                 Ok(Err(e)) => {
                     println!("Error getting chunk index {} /retrying \n{}", index, e);
                     attempt += 1;
                 }
                 Err(_) => {
-                    println!("Reciving window timeout chunk index {} /retrying", index,);
+                    println!("Reciving window timeout chunk index {} /retrying", index);
                     attempt += 1;
                 }
             }
             let ack = Packet::create_ackpacket(index);
-            if let Err(e) = ack.send_packet(socket, &addr).await {
+            if let Err(e) = ack.send_to_peer(&*socket, &addr, &user_lock).await {
                 println!("Error sending ack for chunk {} \n{}", index, e);
             }
             if index > self.total_chunks {

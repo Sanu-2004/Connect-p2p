@@ -20,6 +20,18 @@ use std::{
 use tokio::{net::UdpSocket, sync::Mutex, time::timeout};
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct RelayRegister {
+    pub id: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct RelayEnvelope {
+    pub target_id: String,
+    pub sender_id: String,
+    pub inner: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum Packet {
     Bind(BindingPacket),
     File(FilePacket),
@@ -28,6 +40,8 @@ pub enum Packet {
     Discovery(bool),
     Metadata(FileMetadata),
     MdRes(MetadataRes),
+    RelayRegister(RelayRegister),
+    RelayEnvelope(RelayEnvelope),
 }
 
 impl Packet {
@@ -73,6 +87,14 @@ impl Packet {
         Packet::Discovery(v)
     }
 
+    pub fn create_relay_register(id: String) -> Self {
+        Packet::RelayRegister(RelayRegister { id })
+    }
+
+    pub fn create_relay_envelope(target_id: String, sender_id: String, inner: Vec<u8>) -> Self {
+        Packet::RelayEnvelope(RelayEnvelope { target_id, sender_id, inner })
+    }
+
     pub fn serialize(&self) -> Vec<u8> {
         bincode::serialize(self).expect("failed to Serialize packet")
     }
@@ -89,6 +111,42 @@ impl Packet {
         let data = self.serialize();
         socket.send_to(&data, peer).await?;
         Ok(())
+    }
+
+    /// Send a packet through the relay server by wrapping it in an envelope.
+    pub async fn send_relayed(
+        &self,
+        socket: &UdpSocket,
+        relay_addr: &SocketAddr,
+        target_id: &str,
+        own_id: &str,
+    ) -> tokio::io::Result<()> {
+        let inner = self.serialize();
+        let envelope = Packet::create_relay_envelope(
+            target_id.to_string(),
+            own_id.to_string(),
+            inner,
+        );
+        envelope.send_packet(socket, relay_addr).await
+    }
+
+    /// Send to a peer, automatically using relay if the peer has a relay_id.
+    pub async fn send_to_peer(
+        &self,
+        socket: &UdpSocket,
+        peer_addr: &SocketAddr,
+        user_lock: &Arc<Mutex<User>>,
+    ) -> tokio::io::Result<()> {
+        let relay_info = {
+            let user = user_lock.lock().await;
+            user.get_relay_info_for_peer(peer_addr)
+        };
+
+        if let Some((relay_addr, target_id, own_id)) = relay_info {
+            self.send_relayed(socket, &relay_addr, &target_id, &own_id).await
+        } else {
+            self.send_packet(socket, peer_addr).await
+        }
     }
 
     pub async fn handle_binding(
@@ -177,7 +235,8 @@ impl BindingPacket {
             }
             let packet = Packet::create_binding_res(res, user.get_name());
             drop(user);
-            if let Err(e) = packet.send_packet(socket, &addr).await {
+            // Use send_to_peer for relay-aware sending
+            if let Err(e) = packet.send_to_peer(socket, &addr, &user_lock).await {
                 println!("Error in sending binding response {:?}", e);
             }
         } else {
@@ -185,7 +244,7 @@ impl BindingPacket {
             user.remove_peer(addr);
             let packet = Packet::create_binding_res(false, user.get_name());
             drop(user);
-            if let Err(e) = packet.send_packet(socket, &addr).await {
+            if let Err(e) = packet.send_to_peer(socket, &addr, &user_lock).await {
                 println!("Error in sending binding response {:?}", e);
             }
             execute!(

@@ -6,11 +6,17 @@ use serde::{Serialize, Deserialize};
 pub struct Peer {
     name: String,
     addr: SocketAddr,
+    #[serde(default)]
+    pub relay_id: Option<String>,
 }
 
 impl Peer {
     pub fn new(name: String, addr: SocketAddr) -> Self {
-        Peer { name, addr }
+        Peer { name, addr, relay_id: None }
+    }
+
+    pub fn new_relayed(name: String, addr: SocketAddr, relay_id: String) -> Self {
+        Peer { name, addr, relay_id: Some(relay_id) }
     }
 
     pub fn get_name(&self) -> &str {
@@ -27,5 +33,9 @@ impl Peer {
 
     pub fn get_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    pub fn is_relayed(&self) -> bool {
+        self.relay_id.is_some()
     }
 }

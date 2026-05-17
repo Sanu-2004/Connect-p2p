@@ -1,19 +1,27 @@
 use tokio::net::{UdpSocket, lookup_host};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
+use tokio::time::timeout;
 
-const STUN_SERVER: &str = "stun.l.google.com:19302";
+const STUN_SERVER_1: &str = "stun.l.google.com:19302";
+const STUN_SERVER_2: &str = "stun1.l.google.com:19302";
 const MAGIC_COOKIE: u32 = 0x2112A442;
+const STUN_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum NatType {
+    Direct,    // Full-cone / restricted-cone — STUN works
+    Symmetric, // Symmetric NAT — needs relay
+}
 
 pub async fn get_public(socket: &UdpSocket) -> Result<SocketAddr, Box<dyn std::error::Error>> {
-    let stun_addr = resolve_stun_server().await.ok_or("Failed to resolve STUN server")?;
-    // println!("Using STUN server: {}", stun_addr);
+    let stun_addr = resolve_stun_server(STUN_SERVER_1).await.ok_or("Failed to resolve STUN server")?;
 
     let request = create_stun_request();
     socket.send_to(&request, stun_addr).await?;
 
-    let mut buf = [0u8; 128];
-    let (size, _src_addr) = socket.recv_from(&mut buf).await?;
-
+    let mut buf = [0u8; 256];
+    let (size, _src_addr) = timeout(STUN_TIMEOUT, socket.recv_from(&mut buf)).await??;
 
     if let Some(public_ip) = parse_stun_response(&buf[..size]) {
         Ok(public_ip)
@@ -22,17 +30,49 @@ pub async fn get_public(socket: &UdpSocket) -> Result<SocketAddr, Box<dyn std::e
     }
 }
 
+/// Detects NAT type by querying two different STUN servers.
+/// If the mapped port differs between servers, it's a symmetric NAT.
+pub async fn detect_nat_type(socket: &UdpSocket) -> NatType {
+    let addr1 = match query_stun_server(socket, STUN_SERVER_1).await {
+        Some(a) => a,
+        None => return NatType::Direct, // Can't detect, assume direct
+    };
 
-async fn resolve_stun_server() -> Option<SocketAddr> {
-    let addrs = lookup_host(STUN_SERVER).await.unwrap();
-    
+    let addr2 = match query_stun_server(socket, STUN_SERVER_2).await {
+        Some(a) => a,
+        None => return NatType::Direct, // Can't detect, assume direct
+    };
+
+    if addr1.port() != addr2.port() {
+        NatType::Symmetric
+    } else {
+        NatType::Direct
+    }
+}
+
+async fn query_stun_server(socket: &UdpSocket, server: &str) -> Option<SocketAddr> {
+    let stun_addr = resolve_stun_server(server).await?;
+    let request = create_stun_request();
+    socket.send_to(&request, stun_addr).await.ok()?;
+
+    let mut buf = [0u8; 256];
+    let (size, _) = timeout(STUN_TIMEOUT, socket.recv_from(&mut buf)).await.ok()?.ok()?;
+    parse_stun_response(&buf[..size])
+}
+
+async fn resolve_stun_server(server: &str) -> Option<SocketAddr> {
+    let addrs = lookup_host(server).await.ok()?;
+
+    let mut v4_fallback = None;
     for addr in addrs {
-        if let SocketAddr::V6(_) = addr {
-            return Some(addr);
+        match addr {
+            SocketAddr::V6(_) => return Some(addr),
+            SocketAddr::V4(_) => v4_fallback = Some(addr),
         }
     }
 
-    None
+    // Fallback to IPv4 if no IPv6 available
+    v4_fallback
 }
 
 /// Creates a valid STUN Binding Request packet (RFC 5389)
@@ -64,13 +104,10 @@ fn parse_stun_response(response: &[u8]) -> Option<SocketAddr> {
     }
 
     let attr_type = u16::from_be_bytes([response[20], response[21]]);
-    // let attr_len = u16::from_be_bytes([response[22], response[23]]);
-    // println!("Attr type: {}, Attr len: {}", attr_type, attr_len);
-    
+
     if attr_type == 0x0020 {
         let family = response[25];
         let port = ((response[26] ^ response[4]) as u16) << 8 | (response[27] ^ response[5]) as u16;
-        // println!("{:?}", &response[20..]);
 
         if family == 0x01 {
             let ip = Ipv4Addr::new(
@@ -105,4 +142,3 @@ fn parse_stun_response(response: &[u8]) -> Option<SocketAddr> {
 
     None
 }
-
